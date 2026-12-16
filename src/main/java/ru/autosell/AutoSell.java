@@ -20,6 +20,9 @@ import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallba
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ChatScreen;
+import net.minecraft.client.gui.screens.ConnectScreen;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen;
@@ -65,6 +68,16 @@ public class AutoSell implements ClientModInitializer {
     private boolean refill;  // пора ли идти к сундуку
     private String sellServer; // анка, где сейчас продаём (null = ещё не выбрана)
     private boolean openGui;
+    private boolean autostart = true; // запускаться самому после захода на сервер
+    private boolean justJoined = true; // ещё не запускались после захода
+    private int joinTicks;
+    private static final int RECONNECT_WAIT = 30; // секунд до переподключения
+    private static final int RECONNECT_MAX = 5;   // попыток подряд
+    private ServerData lastServer;
+    private boolean reconnecting;
+    private int reconnectTicks;
+    private int reconnectTries;
+    private int stableTicks;
     private String home = "216";      // анка, где стоит сундук
     private String away = "";         // анки для ухода через запятую, пусто = /hub
 
@@ -125,7 +138,8 @@ public class AutoSell implements ClientModInitializer {
         }
         add(mc -> { mc.player.closeContainer(); return true; }, 1, true);
         // лоты сняты, значит всё непроданное в инвентаре: пора ли к сундуку?
-        add(mc -> { refill = bottleStacks(mc) <= KEEP; return true; }, 1, false);
+        // следующий круг идёт уже на другой анке из списка
+        add(mc -> { refill = bottleStacks(mc) <= KEEP; sellServer = null; return true; }, 1, false);
     }
 
     private void add(Action action, int seconds, boolean inMenu) {
@@ -171,6 +185,7 @@ public class AutoSell implements ClientModInitializer {
             say("не вижу сундук, остановлено");
             return false;
         }, SECOND, false));
+        int closeStep = steps.size() + 36; // шаг, который закрывает сундук
         for (int i = 0; i < 36; i++) {
             steps.add(new Step(mc -> {
                 LocalPlayer player = mc.player;
@@ -178,16 +193,21 @@ public class AutoSell implements ClientModInitializer {
                     say("сундук не открылся, остановлено");
                     return false;
                 }
-                if (player.getInventory().getFreeSlot() < 0) return true; // инвентарь полон
+                // инвентарь полон: сразу закрываем сундук
+                if (player.getInventory().getFreeSlot() < 0) {
+                    index = closeStep - 1;
+                    return true;
+                }
                 // последние 36 слотов окна принадлежат игроку, остальные сундуку
                 for (int slot = 0; slot < player.containerMenu.slots.size() - 36; slot++) {
                     if (!player.containerMenu.slots.get(slot).getItem().is(Items.EXPERIENCE_BOTTLE)) continue;
                     mc.gameMode.handleInventoryMouseClick(
                             player.containerMenu.containerId, slot, 0, ClickType.QUICK_MOVE, player);
-                    break;
+                    return true;
                 }
+                index = closeStep - 1; // в сундуке больше нет пузырьков
                 return true;
-            }, 6, true));
+            }, 3, true));
         }
         steps.add(new Step(mc -> {
             mc.player.closeContainer();
@@ -224,6 +244,7 @@ public class AutoSell implements ClientModInitializer {
             config.load(reader);
             home = config.getProperty("home", home);
             away = config.getProperty("away", away);
+            autostart = Boolean.parseBoolean(config.getProperty("autostart", "true"));
         } catch (IOException ignored) {
         }
     }
@@ -232,6 +253,7 @@ public class AutoSell implements ClientModInitializer {
         Properties config = new Properties();
         config.setProperty("home", home);
         config.setProperty("away", away);
+        config.setProperty("autostart", String.valueOf(autostart));
         try (Writer writer = Files.newBufferedWriter(configFile())) {
             config.store(writer, "AutoSell");
         } catch (IOException e) {
@@ -271,6 +293,15 @@ public class AutoSell implements ClientModInitializer {
                 apply();
                 onClose();
             }).bounds(x + 136, y + 80, 64, 20).build());
+            addRenderableWidget(Button.builder(autostartLabel(), button -> {
+                autostart = !autostart;
+                button.setMessage(autostartLabel());
+                saveConfig();
+            }).bounds(x, y + 104, 200, 20).build());
+        }
+
+        private Component autostartLabel() {
+            return Component.literal("Автостарт при заходе: " + (autostart ? "вкл" : "выкл"));
         }
 
         private void apply() {
@@ -331,6 +362,9 @@ public class AutoSell implements ClientModInitializer {
     }
 
     private int start(boolean repeat) {
+        reconnecting = false;
+        reconnectTicks = 0;
+        justJoined = false;
         loop = repeat;
         LocalPlayer player = Minecraft.getInstance().player;
         if (player == null) return 0;
@@ -356,9 +390,42 @@ public class AutoSell implements ClientModInitializer {
             mc.setScreen(new ConfigScreen());
             return;
         }
-        // вышли с сервера совсем (не переход между /hub и анархией)
-        if (mc.screen instanceof DisconnectedScreen || mc.screen instanceof TitleScreen
-                || mc.screen instanceof JoinMultiplayerScreen) active = false;
+        if (active) {
+            if (mc.getCurrentServer() != null) lastServer = mc.getCurrentServer();
+            // 10 минут без вылетов: счётчик попыток начинается заново
+            if (++stableTicks > 600 * SECOND) reconnectTries = 0;
+        }
+        // связь оборвалась или кикнуло
+        if (mc.screen instanceof DisconnectedScreen) {
+            if (active) reconnecting = true;
+            active = false;
+            justJoined = true;
+            joinTicks = 0;
+            stableTicks = 0;
+            if (reconnecting && autostart && lastServer != null && reconnectTries < RECONNECT_MAX
+                    && ++reconnectTicks >= RECONNECT_WAIT * SECOND) {
+                reconnectTicks = 0;
+                reconnectTries++;
+                ConnectScreen.startConnecting(new TitleScreen(), mc,
+                        ServerAddress.parseString(lastServer.ip), lastServer, false, null);
+            }
+            return;
+        }
+        // вы сами вышли в меню: не переподключаемся
+        if (mc.screen instanceof TitleScreen || mc.screen instanceof JoinMultiplayerScreen) {
+            active = false;
+            reconnecting = false;
+            reconnectTicks = 0;
+            reconnectTries = 0;
+            justJoined = true;
+            joinTicks = 0;
+        }
+        // автостарт: через 10 секунд после захода на сервер
+        if (justJoined && autostart && !active && mc.player != null && mc.screen == null
+                && ++joinTicks >= 10 * SECOND) {
+            justJoined = false;
+            start(true);
+        }
         if (!active || mc.player == null || mc.gameMode == null) return;
         Step step = steps.get(index);
         // пока открыт чат или инвентарь, продажа стоит на паузе
@@ -379,6 +446,7 @@ public class AutoSell implements ClientModInitializer {
     }
 
     private void stop(String reason) {
+        justJoined = false;
         active = false;
         say(reason);
     }
