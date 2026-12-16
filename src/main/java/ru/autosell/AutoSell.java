@@ -24,16 +24,16 @@ public class AutoSell implements ClientModInitializer {
     // настройки
     private static final int PRICE_MIN = 145000; // цена выбирается случайно
     private static final int PRICE_MAX = 149999; // от PRICE_MIN до PRICE_MAX
-    private static final int DELAY_MIN = 5;      // пауза между продажами, секунды
-    private static final int DELAY_MAX = 15;
-    private static final int SALES = 11;       // сколько раз продавать
+    private static final int DELAY_MIN = 3;      // пауза между продажами, секунды
+    private static final int DELAY_MAX = 10;
+    private static final int SALES = 5;        // сколько лотов выставлять
     private static final int IN_HUB = 40;      // секунд сидеть в хабе
     private static final String SERVER = "an216"; // команда возврата на анархию
     private static final int AFTER_JOIN = 10;  // секунд после захода до /ah
     private static final int BUTTON_SLOT = 46; // кнопка в окне /ah
-    private static final int CLICKS = 11;      // сколько раз жать слот 0
+    private static final int CLICKS = 5;       // сколько лотов снимать
     private static final int SECOND = 20;      // тиков в секунде
-    private static final int LETTER = 3;       // тиков на одну букву
+    private static final int LETTER = 2;       // тиков на одну букву
 
     private interface Action { boolean run(Minecraft mc); }           // false = остановиться
     private record Step(Action action, int ticks, boolean inMenu) { }
@@ -62,10 +62,12 @@ public class AutoSell implements ClientModInitializer {
         add(mc -> { mc.player.getInventory().setSelectedSlot(0); return true; }, 0, false);
         for (int i = 0; i < SALES; i++) {
             add(this::equipBottle, 1, false);
-            // секунда уходит на взятие пузырька, поэтому здесь на секунду меньше
-            typeCommand("/ah sell " + random(PRICE_MIN, PRICE_MAX),
-                    // после последней продажи не ждём, сразу идём в /hub
-                    i == SALES - 1 ? SECOND : random((DELAY_MIN - 1) * SECOND, (DELAY_MAX - 1) * SECOND));
+            String command = "/ah sell " + random(PRICE_MIN, PRICE_MAX);
+            // вся пауза 3-10 сек, из неё вычитаем взятие пузырька и набор текста
+            int pause = random(DELAY_MIN * SECOND, DELAY_MAX * SECOND)
+                    - SECOND - command.length() * LETTER;
+            // после последней продажи сразу идём в /hub
+            typeCommand(command, i == SALES - 1 ? SECOND : pause);
         }
         // хаб, возврат на анархию и снятие лотов
         relistStart = steps.size();
