@@ -39,6 +39,7 @@ public class AutoSell implements ClientModInitializer {
     private boolean loop;
     private int index;
     private int timer;
+    private int relistStart; // шаг, с которого начинается снятие лотов
 
     @Override
     public void onInitializeClient() {
@@ -62,6 +63,7 @@ public class AutoSell implements ClientModInitializer {
                     random((DELAY_MIN - 1) * SECOND, (DELAY_MAX - 1) * SECOND));
         }
         // ждём после последней продажи, потом снимаем лоты
+        relistStart = steps.size();
         add(mc -> { say("жду перед снятием лотов"); return true; }, RELIST_AFTER, false);
         add(mc -> { mc.player.connection.sendCommand("ah"); return true; }, 3, false);
         add(mc -> click(mc, BUTTON_SLOT), 5, true);
@@ -115,8 +117,10 @@ public class AutoSell implements ClientModInitializer {
                     player.inventoryMenu.containerId, menuSlot, 0, ClickType.SWAP, player);
             return true;
         }
-        say("пузырьки опыта закончились");
-        return false;
+        // пузырьки кончились: пропускаем остальные продажи и переходим к ожиданию
+        say("всё выставлено");
+        index = relistStart - 1;
+        return true;
     }
 
     private boolean click(Minecraft mc, int slot) {
