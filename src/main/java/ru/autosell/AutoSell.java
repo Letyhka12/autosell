@@ -27,7 +27,7 @@ public class AutoSell implements ClientModInitializer {
     private static final int LETTER = 3;       // тиков на одну букву
 
     private interface Action { boolean run(Minecraft mc); }           // false = остановиться
-    private record Step(Action action, int wait, boolean inMenu) { }
+     private record Step(Action action, int ticks, boolean inMenu) { }
 
     private final List<Step> steps = new ArrayList<>();
     private boolean active;
@@ -137,7 +137,7 @@ public class AutoSell implements ClientModInitializer {
             active = false;
             return;
         }
-        timer = Math.max(1, step.wait());
+        timer = Math.max(1, step.ticks());
         if (++index < steps.size()) return;
         index = 0;
         if (!loop) stop("готово");
