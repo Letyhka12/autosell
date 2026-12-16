@@ -44,6 +44,7 @@ public class AutoSell implements ClientModInitializer {
     private int index;
     private int timer;
     private int relistStart; // шаг, с которого начинается снятие лотов
+    private int ahTries;     // сколько раз повторяли /ah
 
     @Override
     public void onInitializeClient() {
@@ -73,7 +74,17 @@ public class AutoSell implements ClientModInitializer {
         relistStart = steps.size();
         add(mc -> { mc.player.connection.sendCommand("hub"); return true; }, IN_HUB, false);
         add(mc -> { mc.player.connection.sendCommand(SERVER); return true; }, AFTER_JOIN, false);
-        add(mc -> { mc.player.connection.sendCommand("ah"); return true; }, 3, false);
+        int ahStep = steps.size();
+        add(mc -> { mc.player.connection.sendCommand("ah"); return true; }, 2, false);
+        // окно не открылось (рано после захода): пишем /ah ещё раз
+        add(mc -> {
+            if (mc.player.containerMenu != mc.player.inventoryMenu) {
+                ahTries = 0;
+            } else if (++ahTries < 30) {
+                index = ahStep - 1;
+            }
+            return true; // после 30 попыток следующий шаг остановит мод
+        }, 0, true);
         add(mc -> click(mc, BUTTON_SLOT), 5, true);
         for (int i = 0; i < CLICKS; i++) {
             add(mc -> click(mc, 0), 1, true);
@@ -151,6 +162,7 @@ public class AutoSell implements ClientModInitializer {
     private int start(boolean repeat) {
         loop = repeat;
         buildScript(); // новые цены и паузы
+        ahTries = 0;
         index = 0;
         timer = 20;
         active = true;
