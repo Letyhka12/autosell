@@ -71,6 +71,7 @@ public class AutoSell implements ClientModInitializer {
     private boolean autostart = true; // запускаться самому после захода на сервер
     private boolean justJoined = true; // ещё не запускались после захода
     private int joinTicks;
+    private static final int EMPTY_WAIT = 15 * 60; // сундук пуст: проверить снова через столько секунд
     private static final int RECONNECT_WAIT = 30; // секунд до переподключения
     private static final int RECONNECT_MAX = 5;   // попыток подряд
     private ServerData lastServer;
@@ -212,8 +213,14 @@ public class AutoSell implements ClientModInitializer {
         steps.add(new Step(mc -> {
             mc.player.closeContainer();
             if (bottleStacks(mc) > 0) return true;
-            say("пузырьки в сундуке закончились, остановлено");
-            return false;
+            // сундук пуст: уходим в хаб, через 15 минут проверяем снова
+            say("сундук пуст, проверю через 15 минут");
+            mc.player.connection.sendCommand("hub");
+            refill = true;
+            steps.clear();
+            add(m -> true, EMPTY_WAIT, false); // после этого шага начнётся новый круг
+            index = -1;
+            return true;
         }, SECOND, true));
     }
 
