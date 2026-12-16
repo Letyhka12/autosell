@@ -1,0 +1,155 @@
+package ru.autosell;
+
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.ChatScreen;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
+
+public class AutoSell implements ClientModInitializer {
+    // настройки
+    private static final long PRICE = 149999;
+    private static final int SALES = 11;       // сколько раз продавать
+    private static final int BUTTON_SLOT = 46; // кнопка в окне /ah
+    private static final int CLICKS = 11;      // сколько раз жать слот 0
+    private static final int SECOND = 20;      // тиков в секунде
+    private static final int LETTER = 3;       // тиков на одну букву
+
+    private interface Action { boolean run(Minecraft mc); }           // false = остановиться
+    private record Step(Action action, int wait, boolean inMenu) { }
+
+    private final List<Step> steps = new ArrayList<>();
+    private boolean active;
+    private boolean loop;
+    private int index;
+    private int timer;
+
+    @Override
+    public void onInitializeClient() {
+        buildScript();
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(
+            literal("autosell")
+                .executes(c -> start(false))
+                .then(literal("loop").executes(c -> start(true)))
+                .then(literal("stop").executes(c -> { stop("остановлено"); return 1; }))));
+        ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> active = false);
+    }
+
+    private void buildScript() {
+        // хотбар 1
+        add(mc -> { mc.player.getInventory().setSelectedSlot(0); return true; }, 0, false);
+        for (int i = 0; i < SALES; i++) {
+            add(this::equipBottle, 1, false);
+            typeCommand("/ah sell " + PRICE);
+        }
+        add(mc -> { mc.player.connection.sendCommand("ah"); return true; }, 3, false);
+        add(mc -> click(mc, BUTTON_SLOT), 5, true);
+        for (int i = 0; i < CLICKS; i++) {
+            add(mc -> click(mc, 0), 1, true);
+        }
+        add(mc -> { mc.player.closeContainer(); return true; }, 1, true);
+    }
+
+    private void add(Action action, int seconds, boolean inMenu) {
+        steps.add(new Step(action, seconds * SECOND, inMenu));
+    }
+
+    // открывает чат, набирает текст по букве и отправляет
+    private void typeCommand(String text) {
+        for (int i = 1; i <= text.length(); i++) {
+            String part = text.substring(0, i);
+            boolean first = i == 1;
+            steps.add(new Step(mc -> {
+                if (!first && !(mc.screen instanceof ChatScreen)) return chatClosed();
+                mc.setScreen(new ChatScreen(part, false));
+                return true;
+            }, LETTER, first ? false : true));
+        }
+        steps.add(new Step(mc -> {
+            if (!(mc.screen instanceof ChatScreen)) return chatClosed();
+            mc.player.connection.sendCommand(text.substring(1));
+            mc.setScreen(null);
+            return true;
+        }, SECOND, true));
+    }
+
+    private boolean chatClosed() {
+        say("чат закрыт, остановлено");
+        return false;
+    }
+
+    private boolean equipBottle(Minecraft mc) {
+        LocalPlayer player = mc.player;
+        if (player.getInventory().getItem(0).is(Items.EXPERIENCE_BOTTLE)) return true;
+        for (int i = 1; i < 36; i++) {
+            ItemStack stack = player.getInventory().getItem(i);
+            if (!stack.is(Items.EXPERIENCE_BOTTLE)) continue;
+            int menuSlot = i < 9 ? 36 + i : i;
+            // меняем местами найденный стак и первый слот хотбара
+            mc.gameMode.handleInventoryMouseClick(
+                    player.inventoryMenu.containerId, menuSlot, 0, ClickType.SWAP, player);
+            return true;
+        }
+        say("пузырьки опыта закончились");
+        return false;
+    }
+
+    private boolean click(Minecraft mc, int slot) {
+        LocalPlayer player = mc.player;
+        if (player.containerMenu == player.inventoryMenu || slot >= player.containerMenu.slots.size()) {
+            say("окно аукциона не открыто");
+            return false;
+        }
+        mc.gameMode.handleInventoryMouseClick(
+                player.containerMenu.containerId, slot, 0, ClickType.PICKUP, player);
+        return true;
+    }
+
+    private int start(boolean repeat) {
+        loop = repeat;
+        index = 0;
+        timer = 20;
+        active = true;
+        say("старт" + (repeat ? " по кругу. Стоп: /autosell stop" : ""));
+        return 1;
+    }
+
+    private void tick(Minecraft mc) {
+        if (!active || mc.player == null || mc.gameMode == null) return;
+        Step step = steps.get(index);
+        // пока открыт чат или инвентарь, продажа стоит на паузе
+        if (!step.inMenu() && mc.screen != null) return;
+        if (--timer > 0) return;
+
+        if (!step.action().run(mc)) {
+            active = false;
+            return;
+        }
+        timer = Math.max(1, step.wait());
+        if (++index < steps.size()) return;
+        index = 0;
+        if (!loop) stop("готово");
+    }
+
+    private void stop(String reason) {
+        active = false;
+        say(reason);
+    }
+
+    private void say(String text) {
+        LocalPlayer player = Minecraft.getInstance().player;
+        if (player != null) player.displayClientMessage(Component.literal("[AutoSell] " + text), false);
+    }
+}
