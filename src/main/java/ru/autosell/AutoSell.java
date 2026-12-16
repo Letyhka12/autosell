@@ -27,7 +27,6 @@ public class AutoSell implements ClientModInitializer {
     private static final int DELAY_MIN = 5;      // пауза между продажами, секунды
     private static final int DELAY_MAX = 15;
     private static final int SALES = 11;       // сколько раз продавать
-    private static final int BEFORE_HUB = 10;  // секунд после последней продажи до /hub
     private static final int IN_HUB = 40;      // секунд сидеть в хабе
     private static final String SERVER = "an216"; // команда возврата на анархию
     private static final int AFTER_JOIN = 10;  // секунд после захода до /ah
@@ -50,7 +49,8 @@ public class AutoSell implements ClientModInitializer {
     public void onInitializeClient() {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(
             literal("autosell")
-                .executes(c -> start(false))
+                .executes(c -> start(true))
+                .then(literal("once").executes(c -> start(false)))
                 .then(literal("loop").executes(c -> start(true)))
                 .then(literal("stop").executes(c -> { stop("остановлено"); return 1; }))));
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
@@ -64,11 +64,11 @@ public class AutoSell implements ClientModInitializer {
             add(this::equipBottle, 1, false);
             // секунда уходит на взятие пузырька, поэтому здесь на секунду меньше
             typeCommand("/ah sell " + random(PRICE_MIN, PRICE_MAX),
-                    random((DELAY_MIN - 1) * SECOND, (DELAY_MAX - 1) * SECOND));
+                    // после последней продажи не ждём, сразу идём в /hub
+                    i == SALES - 1 ? SECOND : random((DELAY_MIN - 1) * SECOND, (DELAY_MAX - 1) * SECOND));
         }
         // хаб, возврат на анархию и снятие лотов
         relistStart = steps.size();
-        add(mc -> { say("всё выставлено, скоро /hub"); return true; }, BEFORE_HUB, false);
         add(mc -> { mc.player.connection.sendCommand("hub"); return true; }, IN_HUB, false);
         add(mc -> { mc.player.connection.sendCommand(SERVER); return true; }, AFTER_JOIN, false);
         add(mc -> { mc.player.connection.sendCommand("ah"); return true; }, 3, false);
@@ -108,6 +108,13 @@ public class AutoSell implements ClientModInitializer {
 
     private boolean chatClosed() {
         say("чат закрыт, остановлено");
+        return false;
+    }
+
+    private static boolean hasBottle(Minecraft mc) {
+        for (int i = 0; i < 36; i++) {
+            if (mc.player.getInventory().getItem(i).is(Items.EXPERIENCE_BOTTLE)) return true;
+        }
         return false;
     }
 
@@ -157,6 +164,8 @@ public class AutoSell implements ClientModInitializer {
         Step step = steps.get(index);
         // пока открыт чат или инвентарь, продажа стоит на паузе
         if (!step.inMenu() && mc.screen != null) return;
+        // пузырьки кончились: не досиживаем паузу между продажами
+        if (index > 1 && index < relistStart && timer > SECOND && !hasBottle(mc)) timer = SECOND;
         if (--timer > 0) return;
 
         if (!step.action().run(mc)) {
