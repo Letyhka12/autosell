@@ -14,20 +14,25 @@ import net.minecraft.world.item.Items;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 
 import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
 
 public class AutoSell implements ClientModInitializer {
     // настройки
-    private static final long PRICE = 149999;
+    private static final int PRICE_MIN = 145000; // цена выбирается случайно
+    private static final int PRICE_MAX = 149999; // от PRICE_MIN до PRICE_MAX
+    private static final int DELAY_MIN = 5;      // пауза между продажами, секунды
+    private static final int DELAY_MAX = 15;
     private static final int SALES = 11;       // сколько раз продавать
+    private static final int RELIST_AFTER = 60; // секунд ждать перед снятием лотов
     private static final int BUTTON_SLOT = 46; // кнопка в окне /ah
     private static final int CLICKS = 11;      // сколько раз жать слот 0
     private static final int SECOND = 20;      // тиков в секунде
     private static final int LETTER = 3;       // тиков на одну букву
 
     private interface Action { boolean run(Minecraft mc); }           // false = остановиться
-     private record Step(Action action, int ticks, boolean inMenu) { }
+    private record Step(Action action, int ticks, boolean inMenu) { }
 
     private final List<Step> steps = new ArrayList<>();
     private boolean active;
@@ -37,7 +42,6 @@ public class AutoSell implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
-        buildScript();
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(
             literal("autosell")
                 .executes(c -> start(false))
@@ -48,12 +52,17 @@ public class AutoSell implements ClientModInitializer {
     }
 
     private void buildScript() {
+        steps.clear();
         // хотбар 1
         add(mc -> { mc.player.getInventory().setSelectedSlot(0); return true; }, 0, false);
         for (int i = 0; i < SALES; i++) {
             add(this::equipBottle, 1, false);
-            typeCommand("/ah sell " + PRICE);
+            // секунда уходит на взятие пузырька, поэтому здесь на секунду меньше
+            typeCommand("/ah sell " + random(PRICE_MIN, PRICE_MAX),
+                    random((DELAY_MIN - 1) * SECOND, (DELAY_MAX - 1) * SECOND));
         }
+        // ждём после последней продажи, потом снимаем лоты
+        add(mc -> { say("жду перед снятием лотов"); return true; }, RELIST_AFTER, false);
         add(mc -> { mc.player.connection.sendCommand("ah"); return true; }, 3, false);
         add(mc -> click(mc, BUTTON_SLOT), 5, true);
         for (int i = 0; i < CLICKS; i++) {
@@ -67,7 +76,7 @@ public class AutoSell implements ClientModInitializer {
     }
 
     // открывает чат, набирает текст по букве и отправляет
-    private void typeCommand(String text) {
+    private void typeCommand(String text, int pause) {
         for (int i = 1; i <= text.length(); i++) {
             String part = text.substring(0, i);
             boolean first = i == 1;
@@ -82,7 +91,11 @@ public class AutoSell implements ClientModInitializer {
             mc.player.connection.sendCommand(text.substring(1));
             mc.setScreen(null);
             return true;
-        }, SECOND, true));
+        }, pause, true));
+    }
+
+    private static int random(int min, int max) {
+        return ThreadLocalRandom.current().nextInt(min, max + 1);
     }
 
     private boolean chatClosed() {
@@ -119,6 +132,7 @@ public class AutoSell implements ClientModInitializer {
 
     private int start(boolean repeat) {
         loop = repeat;
+        buildScript(); // новые цены и паузы
         index = 0;
         timer = 20;
         active = true;
@@ -140,7 +154,8 @@ public class AutoSell implements ClientModInitializer {
         timer = Math.max(1, step.ticks());
         if (++index < steps.size()) return;
         index = 0;
-        if (!loop) stop("готово");
+        if (loop) buildScript();
+        else stop("готово");
     }
 
     private void stop(String reason) {
