@@ -3,9 +3,11 @@ package ru.autosell;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ChatScreen;
+import net.minecraft.client.gui.screens.DisconnectedScreen;
+import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.inventory.ClickType;
@@ -25,7 +27,10 @@ public class AutoSell implements ClientModInitializer {
     private static final int DELAY_MIN = 5;      // пауза между продажами, секунды
     private static final int DELAY_MAX = 15;
     private static final int SALES = 11;       // сколько раз продавать
-    private static final int RELIST_AFTER = 60; // секунд ждать перед снятием лотов
+    private static final int BEFORE_HUB = 10;  // секунд после последней продажи до /hub
+    private static final int IN_HUB = 40;      // секунд сидеть в хабе
+    private static final String SERVER = "an216"; // команда возврата на анархию
+    private static final int AFTER_JOIN = 10;  // секунд после захода до /ah
     private static final int BUTTON_SLOT = 46; // кнопка в окне /ah
     private static final int CLICKS = 11;      // сколько раз жать слот 0
     private static final int SECOND = 20;      // тиков в секунде
@@ -49,7 +54,6 @@ public class AutoSell implements ClientModInitializer {
                 .then(literal("loop").executes(c -> start(true)))
                 .then(literal("stop").executes(c -> { stop("остановлено"); return 1; }))));
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
-        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> active = false);
     }
 
     private void buildScript() {
@@ -62,9 +66,11 @@ public class AutoSell implements ClientModInitializer {
             typeCommand("/ah sell " + random(PRICE_MIN, PRICE_MAX),
                     random((DELAY_MIN - 1) * SECOND, (DELAY_MAX - 1) * SECOND));
         }
-        // ждём после последней продажи, потом снимаем лоты
+        // хаб, возврат на анархию и снятие лотов
         relistStart = steps.size();
-        add(mc -> { say("жду перед снятием лотов"); return true; }, RELIST_AFTER, false);
+        add(mc -> { say("всё выставлено, скоро /hub"); return true; }, BEFORE_HUB, false);
+        add(mc -> { mc.player.connection.sendCommand("hub"); return true; }, IN_HUB, false);
+        add(mc -> { mc.player.connection.sendCommand(SERVER); return true; }, AFTER_JOIN, false);
         add(mc -> { mc.player.connection.sendCommand("ah"); return true; }, 3, false);
         add(mc -> click(mc, BUTTON_SLOT), 5, true);
         for (int i = 0; i < CLICKS; i++) {
@@ -118,7 +124,6 @@ public class AutoSell implements ClientModInitializer {
             return true;
         }
         // пузырьки кончились: пропускаем остальные продажи и переходим к ожиданию
-        say("всё выставлено");
         index = relistStart - 1;
         return true;
     }
@@ -145,6 +150,9 @@ public class AutoSell implements ClientModInitializer {
     }
 
     private void tick(Minecraft mc) {
+        // вышли с сервера совсем (не переход между /hub и анархией)
+        if (mc.screen instanceof DisconnectedScreen || mc.screen instanceof TitleScreen
+                || mc.screen instanceof JoinMultiplayerScreen) active = false;
         if (!active || mc.player == null || mc.gameMode == null) return;
         Step step = steps.get(index);
         // пока открыт чат или инвентарь, продажа стоит на паузе
