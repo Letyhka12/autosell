@@ -1,6 +1,21 @@
 package ru.autosell;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.world.Container;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
+import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Properties;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
@@ -27,8 +42,8 @@ public class AutoSell implements ClientModInitializer {
     private static final int DELAY_MIN = 3;      // пауза между продажами, секунды
     private static final int DELAY_MAX = 10;
     private static final int SALES = 5;        // сколько лотов выставлять
-    private static final int IN_HUB = 40;      // секунд сидеть в хабе
-    private static final String SERVER = "an216"; // команда возврата на анархию
+    private static final int KEEP = 5;         // осталось столько стаков или меньше: идём к сундуку
+    private static final int AWAY_WAIT = 40;   // секунд сидеть на другой анке
     private static final int AFTER_JOIN = 10;  // секунд после захода до /ah
     private static final int BUTTON_SLOT = 46; // кнопка в окне /ah
     private static final int CLICKS = 5;       // сколько лотов снимать
@@ -45,12 +60,21 @@ public class AutoSell implements ClientModInitializer {
     private int timer;
     private int relistStart; // шаг, с которого начинается снятие лотов
     private int ahTries;     // сколько раз повторяли /ah
+    private int sellStart;   // шаг, с которого начинаются продажи
+    private int awayNumber;  // какая анка из списка следующая
+    private boolean refill;  // пора ли идти к сундуку
+    private String sellServer; // анка, где сейчас продаём (null = ещё не выбрана)
+    private boolean openGui;
+    private String home = "216";      // анка, где стоит сундук
+    private String away = "";         // анки для ухода через запятую, пусто = /hub
 
     @Override
     public void onInitializeClient() {
+        loadConfig();
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(
             literal("autosell")
                 .executes(c -> start(true))
+                .then(literal("gui").executes(c -> { openGui = true; return 1; }))
                 .then(literal("once").executes(c -> start(false)))
                 .then(literal("loop").executes(c -> start(true)))
                 .then(literal("stop").executes(c -> { stop("остановлено"); return 1; }))));
@@ -61,6 +85,16 @@ public class AutoSell implements ClientModInitializer {
         steps.clear();
         // хотбар 1
         add(mc -> { mc.player.getInventory().setSelectedSlot(0); return true; }, 0, false);
+        if (refill) {
+            add(mc -> { mc.player.connection.sendCommand("an" + home); return true; }, AFTER_JOIN, false);
+            addChestSteps();
+        }
+        if (refill || sellServer == null) {
+            sellServer = nextAway();
+            add(mc -> { mc.player.connection.sendCommand(sellServer); return true; }, AFTER_JOIN, false);
+            refill = false;
+        }
+        sellStart = steps.size();
         for (int i = 0; i < SALES; i++) {
             add(this::equipBottle, 1, false);
             String command = "/ah sell " + random(PRICE_MIN, PRICE_MAX);
@@ -70,10 +104,10 @@ public class AutoSell implements ClientModInitializer {
             // после последней продажи сразу идём в /hub
             typeCommand(command, i == SALES - 1 ? SECOND : pause);
         }
-        // хаб, возврат на анархию и снятие лотов
+        // хаб, возврат на анку продажи и снятие лотов
         relistStart = steps.size();
-        add(mc -> { mc.player.connection.sendCommand("hub"); return true; }, IN_HUB, false);
-        add(mc -> { mc.player.connection.sendCommand(SERVER); return true; }, AFTER_JOIN, false);
+        add(mc -> { mc.player.connection.sendCommand("hub"); return true; }, AWAY_WAIT, false);
+        add(mc -> { mc.player.connection.sendCommand(sellServer); return true; }, AFTER_JOIN, false);
         int ahStep = steps.size();
         add(mc -> { mc.player.connection.sendCommand("ah"); return true; }, 2, false);
         // окно не открылось (рано после захода): пишем /ah ещё раз
@@ -90,6 +124,8 @@ public class AutoSell implements ClientModInitializer {
             add(mc -> click(mc, 0), 1, true);
         }
         add(mc -> { mc.player.closeContainer(); return true; }, 1, true);
+        // лоты сняты, значит всё непроданное в инвентаре: пора ли к сундуку?
+        add(mc -> { refill = bottleStacks(mc) <= KEEP; return true; }, 1, false);
     }
 
     private void add(Action action, int seconds, boolean inMenu) {
@@ -122,6 +158,141 @@ public class AutoSell implements ClientModInitializer {
     private boolean chatClosed() {
         say("чат закрыт, остановлено");
         return false;
+    }
+
+    // набирает из сундука пузырьки, пока в инвентаре есть место
+    private void addChestSteps() {
+        steps.add(new Step(mc -> {
+            if (mc.hitResult instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK
+                    && mc.level.getBlockEntity(hit.getBlockPos()) instanceof Container) {
+                mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
+                return true;
+            }
+            say("не вижу сундук, остановлено");
+            return false;
+        }, SECOND, false));
+        for (int i = 0; i < 36; i++) {
+            steps.add(new Step(mc -> {
+                LocalPlayer player = mc.player;
+                if (player.containerMenu == player.inventoryMenu) {
+                    say("сундук не открылся, остановлено");
+                    return false;
+                }
+                if (player.getInventory().getFreeSlot() < 0) return true; // инвентарь полон
+                // последние 36 слотов окна принадлежат игроку, остальные сундуку
+                for (int slot = 0; slot < player.containerMenu.slots.size() - 36; slot++) {
+                    if (!player.containerMenu.slots.get(slot).getItem().is(Items.EXPERIENCE_BOTTLE)) continue;
+                    mc.gameMode.handleInventoryMouseClick(
+                            player.containerMenu.containerId, slot, 0, ClickType.QUICK_MOVE, player);
+                    break;
+                }
+                return true;
+            }, 6, true));
+        }
+        steps.add(new Step(mc -> {
+            mc.player.closeContainer();
+            if (bottleStacks(mc) > 0) return true;
+            say("пузырьки в сундуке закончились, остановлено");
+            return false;
+        }, SECOND, true));
+    }
+
+    private static int bottleStacks(Minecraft mc) {
+        int count = 0;
+        for (int i = 0; i < 36; i++) {
+            if (mc.player.getInventory().getItem(i).is(Items.EXPERIENCE_BOTTLE)) count++;
+        }
+        return count;
+    }
+
+    private String nextAway() {
+        List<String> list = new ArrayList<>();
+        for (String part : away.split("[^0-9]+")) {
+            if (!part.isEmpty()) list.add(part);
+        }
+        return "an" + list.get(awayNumber++ % list.size());
+    }
+
+    private static Path configFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("autosell.properties");
+    }
+
+    private void loadConfig() {
+        if (!Files.exists(configFile())) return;
+        Properties config = new Properties();
+        try (Reader reader = Files.newBufferedReader(configFile())) {
+            config.load(reader);
+            home = config.getProperty("home", home);
+            away = config.getProperty("away", away);
+        } catch (IOException ignored) {
+        }
+    }
+
+    private void saveConfig() {
+        Properties config = new Properties();
+        config.setProperty("home", home);
+        config.setProperty("away", away);
+        try (Writer writer = Files.newBufferedWriter(configFile())) {
+            config.store(writer, "AutoSell");
+        } catch (IOException e) {
+            say("не удалось сохранить настройки");
+        }
+    }
+
+    private class ConfigScreen extends Screen {
+        private EditBox homeBox;
+        private EditBox awayBox;
+
+        ConfigScreen() {
+            super(Component.literal("AutoSell"));
+        }
+
+        @Override
+        protected void init() {
+            int x = width / 2 - 100;
+            int y = height / 2 - 60;
+            homeBox = new EditBox(font, x, y, 200, 20, Component.literal("home"));
+            homeBox.setValue(home);
+            addRenderableWidget(homeBox);
+            awayBox = new EditBox(font, x, y + 45, 200, 20, Component.literal("away"));
+            awayBox.setMaxLength(200);
+            awayBox.setValue(away);
+            addRenderableWidget(awayBox);
+            addRenderableWidget(Button.builder(Component.literal("Старт"), button -> {
+                apply();
+                onClose();
+                start(true);
+            }).bounds(x, y + 80, 64, 20).build());
+            addRenderableWidget(Button.builder(Component.literal("Стоп"), button -> {
+                onClose();
+                AutoSell.this.stop("остановлено");
+            }).bounds(x + 68, y + 80, 64, 20).build());
+            addRenderableWidget(Button.builder(Component.literal("Сохранить"), button -> {
+                apply();
+                onClose();
+            }).bounds(x + 136, y + 80, 64, 20).build());
+        }
+
+        private void apply() {
+            String digits = homeBox.getValue().replaceAll("[^0-9]", "");
+            if (!digits.isEmpty()) home = digits;
+            away = awayBox.getValue().trim();
+            saveConfig();
+        }
+
+        @Override
+        public void render(GuiGraphics graphics, int mouseX, int mouseY, float delta) {
+            super.render(graphics, mouseX, mouseY, delta);
+            int x = width / 2 - 100;
+            int y = height / 2 - 60;
+            graphics.drawString(font, "Анка с сундуком (например 216)", x, y - 12, 0xFFFFFFFF);
+            graphics.drawString(font, "Анки для продажи (через запятую)", x, y + 33, 0xFFFFFFFF);
+        }
+
+        @Override
+        public boolean isPauseScreen() {
+            return false;
+        }
     }
 
     private static boolean hasBottle(Minecraft mc) {
@@ -161,6 +332,14 @@ public class AutoSell implements ClientModInitializer {
 
     private int start(boolean repeat) {
         loop = repeat;
+        LocalPlayer player = Minecraft.getInstance().player;
+        if (player == null) return 0;
+        if (away.replaceAll("[^0-9]", "").isEmpty()) {
+            say("укажите анки для продажи: /autosell gui");
+            return 0;
+        }
+        refill = bottleStacks(Minecraft.getInstance()) <= KEEP;
+        sellServer = null;
         buildScript(); // новые цены и паузы
         ahTries = 0;
         index = 0;
@@ -171,6 +350,12 @@ public class AutoSell implements ClientModInitializer {
     }
 
     private void tick(Minecraft mc) {
+        // окно настроек открываем после того, как закроется чат
+        if (openGui && mc.screen == null) {
+            openGui = false;
+            mc.setScreen(new ConfigScreen());
+            return;
+        }
         // вышли с сервера совсем (не переход между /hub и анархией)
         if (mc.screen instanceof DisconnectedScreen || mc.screen instanceof TitleScreen
                 || mc.screen instanceof JoinMultiplayerScreen) active = false;
@@ -179,7 +364,7 @@ public class AutoSell implements ClientModInitializer {
         // пока открыт чат или инвентарь, продажа стоит на паузе
         if (!step.inMenu() && mc.screen != null) return;
         // пузырьки кончились: не досиживаем паузу между продажами
-        if (index > 1 && index < relistStart && timer > SECOND && !hasBottle(mc)) timer = SECOND;
+        if (index > sellStart && index < relistStart && timer > SECOND && !hasBottle(mc)) timer = SECOND;
         if (--timer > 0) return;
 
         if (!step.action().run(mc)) {
