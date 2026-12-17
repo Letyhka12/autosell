@@ -33,6 +33,7 @@ import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.ItemStack;
 
@@ -113,8 +114,7 @@ public class AutoSell implements ClientModInitializer {
 
     private void buildScript() {
         steps.clear();
-        // хотбар 1
-        add(mc -> { mc.player.getInventory().setSelectedSlot(0); return true; }, 0, false);
+        add(mc -> true, 0, false);
         if (refill) {
             add(mc -> { mc.player.connection.sendCommand("an" + home); return true; }, AFTER_JOIN, false);
             addChestSteps();
@@ -177,12 +177,15 @@ public class AutoSell implements ClientModInitializer {
         }
         steps.add(new Step(mc -> {
             if (!(mc.screen instanceof ChatScreen)) return chatClosed();
-            ItemStack held = mc.player.getInventory().getItem(0);
+            ItemStack held = mc.player.getMainHandItem();
             if (!ready(held)) {
-                say("в первом слоте не то количество, не продаю, остановлено");
+                say("в руке не то количество, не продаю, остановлено");
                 return false;
             }
             tooExpensive = false;
+            // ещё раз сообщаем серверу, какой слот в руке (после смены анки он мог забыть)
+            mc.player.connection.send(
+                    new ServerboundSetCarriedItemPacket(mc.player.getInventory().getSelectedSlot()));
             mc.player.connection.sendCommand(command.substring(1));
             mc.setScreen(null);
             return true;
@@ -488,14 +491,14 @@ public class AutoSell implements ClientModInitializer {
 
     private boolean hasBottle(Minecraft mc) {
         for (int i = 0; i < 36; i++) {
-            if (lots(mc.player.getInventory().getItem(i)) > 0) return true;
+            if (rowOf(mc.player.getInventory().getItem(i)) >= 0) return true;
         }
         return false;
     }
 
-    // выбирает случайную цену для предмета в первом слоте
+    // выбирает случайную цену для предмета в руке
     private boolean prepare(LocalPlayer player) {
-        int row = rowOf(player.getInventory().getItem(0));
+        int row = rowOf(player.getMainHandItem());
         if (row < 0) return false;
         price = random(priceMin[row], priceMax[row]);
         priceFloor = priceMin[row] / 2;
@@ -523,15 +526,56 @@ public class AutoSell implements ClientModInitializer {
                 mc.player.inventoryMenu.containerId, menuSlot, button, ClickType.PICKUP, mc.player);
     }
 
+    private static int emptySlot(LocalPlayer player, int from, int to, int except) {
+        for (int i = from; i < to; i++) {
+            if (i != except && player.getInventory().getItem(i).isEmpty()) return i;
+        }
+        return -1;
+    }
+
+    // складывает неполные стаки вместе, чтобы набралась пачка нужного размера
+    private boolean merge(Minecraft mc) {
+        LocalPlayer player = mc.player;
+        for (int base = 0; base < 36; base++) {
+            ItemStack stack = player.getInventory().getItem(base);
+            int row = rowOf(stack);
+            if (row < 0 || amount[row] == 0 || amount[row] > stack.getMaxStackSize()) continue;
+            int total = 0;
+            for (int i = 0; i < 36; i++) {
+                ItemStack other = player.getInventory().getItem(i);
+                if (ItemStack.isSameItemSameComponents(stack, other)) total += other.getCount();
+            }
+            if (total < amount[row]) continue;
+            for (int i = 0; i < 36 && player.getInventory().getItem(base).getCount() < amount[row]; i++) {
+                if (i == base || !ItemStack.isSameItemSameComponents(
+                        player.getInventory().getItem(base), player.getInventory().getItem(i))) continue;
+                invClick(mc, i, 0);    // взяли
+                invClick(mc, base, 0); // добавили к основному стаку
+                if (!player.inventoryMenu.getCarried().isEmpty()) invClick(mc, i, 0); // лишнее назад
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // берёт в руку следующий лот из любого слота хотбара или инвентаря
     private boolean equipBottle(Minecraft mc) {
         LocalPlayer player = mc.player;
-        if (ready(player.getInventory().getItem(0))) return prepare(player);
-        // ищем, откуда взять: сначала в остальных слотах, потом в первом
+        // готовый лот уже в хотбаре: просто переключаемся на этот слот
+        for (int i = 0; i < 9; i++) {
+            if (!ready(player.getInventory().getItem(i))) continue;
+            player.getInventory().setSelectedSlot(i);
+            return prepare(player);
+        }
         int source = -1;
-        for (int i = 1; i < 36 && source < 0; i++) {
+        for (int i = 0; i < 36 && source < 0; i++) {
             if (lots(player.getInventory().getItem(i)) > 0) source = i;
         }
-        if (source < 0 && lots(player.getInventory().getItem(0)) > 0) source = 0;
+        if (source < 0 && merge(mc)) {
+            for (int i = 0; i < 36 && source < 0; i++) {
+                if (lots(player.getInventory().getItem(i)) > 0) source = i;
+            }
+        }
         if (source < 0) {
             // предметы кончились: пропускаем остальные продажи и переходим к ожиданию
             index = relistStart - 1;
@@ -539,38 +583,40 @@ public class AutoSell implements ClientModInitializer {
         }
         ItemStack stack = player.getInventory().getItem(source);
         int count = amount[rowOf(stack)];
-        if (source > 0 && (count == 0 || stack.getCount() == count)) {
-            mc.gameMode.handleInventoryMouseClick(player.inventoryMenu.containerId,
-                    source < 9 ? 36 + source : source, 0, ClickType.SWAP, player);
-            return prepare(player);
-        }
-        // нужна только часть стака: сначала освобождаем первый слот
-        if (!player.getInventory().getItem(0).isEmpty()) {
-            int empty = -1;
-            for (int i = 1; i < 36 && empty < 0; i++) {
-                if (player.getInventory().getItem(i).isEmpty()) empty = i;
+        int total = stack.getCount();
+        int target = emptySlot(player, 0, 9, source);
+        if (count == 0 || total == count) {
+            if (source < 9) {
+                target = source;
+            } else {
+                if (target < 0) target = player.getInventory().getSelectedSlot();
+                mc.gameMode.handleInventoryMouseClick(player.inventoryMenu.containerId,
+                        source, target, ClickType.SWAP, player);
             }
-            if (empty < 0) {
-                say("нужен свободный слот, чтобы разделить стак, остановлено");
-                return false;
-            }
-            invClick(mc, 0, 0);
-            invClick(mc, empty, 0);
-            if (source == 0) source = empty;
-        }
-        int total = player.getInventory().getItem(source).getCount();
-        invClick(mc, source, 0); // взяли весь стак
-        if (count <= total - count) {
-            // кладём нужное в первый слот по одной, остаток возвращаем
-            for (int i = 0; i < count; i++) invClick(mc, 0, 1);
-            invClick(mc, source, 0);
         } else {
-            // быстрее наоборот: лишнее оставляем на месте, остальное в первый слот
-            for (int i = 0; i < total - count; i++) invClick(mc, source, 1);
-            invClick(mc, 0, 0);
+            // нужна часть стака: для неё нужен пустой слот в хотбаре
+            if (target < 0) {
+                target = source == 0 ? 1 : 0;
+                int empty = emptySlot(player, 9, 36, source);
+                if (empty < 0) {
+                    say("нужен свободный слот, чтобы разделить стак, остановлено");
+                    return false;
+                }
+                invClick(mc, target, 0);
+                invClick(mc, empty, 0);
+            }
+            invClick(mc, source, 0); // взяли весь стак
+            if (count <= total - count) {
+                for (int i = 0; i < count; i++) invClick(mc, target, 1);
+                invClick(mc, source, 0);
+            } else {
+                for (int i = 0; i < total - count; i++) invClick(mc, source, 1);
+                invClick(mc, target, 0);
+            }
         }
-        if (ready(player.getInventory().getItem(0))) return prepare(player);
-        say("не получилось отделить нужное количество, остановлено");
+        player.getInventory().setSelectedSlot(target);
+        if (ready(player.getMainHandItem())) return prepare(player);
+        say("не получилось взять нужное количество, остановлено");
         return false;
     }
 
@@ -603,7 +649,7 @@ public class AutoSell implements ClientModInitializer {
         index = 0;
         timer = 20;
         active = true;
-        say("старт" + (repeat ? " по кругу. Стоп: /autosell stop" : ""));
+        say("старт, версия 8" + (repeat ? " по кругу. Стоп: /autosell stop" : ""));
         return 1;
     }
 
