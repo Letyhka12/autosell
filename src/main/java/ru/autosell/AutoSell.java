@@ -1,6 +1,7 @@
 package ru.autosell;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
@@ -87,15 +88,19 @@ public class AutoSell implements ClientModInitializer {
     private final int[] priceMin = {145000, 0, 0, 0, 0, 0};
     private final int[] priceMax = {149999, 0, 0, 0, 0, 0};
     private final int[] amount = new int[ROWS]; // по сколько штук продавать, 0 = весь стак
-    private int splitSource = -1; // откуда сейчас отсчитываем штуки
-    private int splitTarget;      // сколько нужно отсчитать
-    private int repeatTicks;      // шаг просит повторить себя через столько тиков
+    private int price;            // цена текущего лота
+    private int priceFloor;       // ниже этой цены не опускаемся
+    private boolean tooExpensive; // сервер ответил "слишком дорого"
     private String command = "";      // команда продажи для предмета в руке
     private String away = "";         // анки для ухода через запятую, пусто = /hub
 
     @Override
     public void onInitializeClient() {
         loadConfig();
+        ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
+            String text = message.getString().replaceAll("§.", "").toLowerCase();
+            if (text.contains("слишком дорого")) tooExpensive = true;
+        });
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(
             literal("autosell")
                 .executes(c -> start(true))
@@ -160,6 +165,7 @@ public class AutoSell implements ClientModInitializer {
     // открывает чат, набирает команду по букве и отправляет
     private void typeCommand(int pause) {
         int longest = "/ah sell 2000000000".length();
+        int typeStart = steps.size();
         for (int i = 1; i <= longest; i++) {
             int length = i;
             boolean first = i == 1;
@@ -176,10 +182,23 @@ public class AutoSell implements ClientModInitializer {
                 say("в первом слоте не то количество, не продаю, остановлено");
                 return false;
             }
+            tooExpensive = false;
             mc.player.connection.sendCommand(command.substring(1));
             mc.setScreen(null);
             return true;
-        }, pause, true));
+        }, 2 * SECOND, true)); // две секунды ждём ответ сервера
+        steps.add(new Step(mc -> {
+            if (!tooExpensive) return true;
+            // сбавляем 5-10к (для дешёвых предметов не больше десятой части)
+            price -= Math.max(1, Math.min(random(5000, 10000), price / 10));
+            if (price < priceFloor) {
+                say("цену пришлось бы сбить больше чем вдвое, остановлено");
+                return false;
+            }
+            command = "/ah sell " + price;
+            index = typeStart - 1; // набираем команду заново
+            return true;
+        }, Math.max(1, pause - 2 * SECOND), true));
     }
 
     private static int random(int min, int max) {
@@ -478,7 +497,9 @@ public class AutoSell implements ClientModInitializer {
     private boolean prepare(LocalPlayer player) {
         int row = rowOf(player.getInventory().getItem(0));
         if (row < 0) return false;
-        command = "/ah sell " + random(priceMin[row], priceMax[row]);
+        price = random(priceMin[row], priceMax[row]);
+        priceFloor = priceMin[row] / 2;
+        command = "/ah sell " + price;
         return true;
     }
 
@@ -504,20 +525,6 @@ public class AutoSell implements ClientModInitializer {
 
     private boolean equipBottle(Minecraft mc) {
         LocalPlayer player = mc.player;
-        if (splitSource >= 0) {
-            // кладём по одной штуке за тик, пока не наберётся нужное количество
-            boolean holding = !player.inventoryMenu.getCarried().isEmpty();
-            if (holding && player.getInventory().getItem(0).getCount() < splitTarget) {
-                invClick(mc, 0, 1);
-                repeatTicks = 1;
-                return true;
-            }
-            if (holding) invClick(mc, splitSource, 0); // остаток вернули
-            splitSource = -1;
-            if (ready(player.getInventory().getItem(0))) return prepare(player);
-            say("не получилось отделить нужное количество, остановлено");
-            return false;
-        }
         if (ready(player.getInventory().getItem(0))) return prepare(player);
         // ищем, откуда взять: сначала в остальных слотах, потом в первом
         int source = -1;
@@ -551,11 +558,20 @@ public class AutoSell implements ClientModInitializer {
             invClick(mc, empty, 0);
             if (source == 0) source = empty;
         }
-        invClick(mc, source, 0); // взяли стак на курсор
-        splitSource = source;
-        splitTarget = count;
-        repeatTicks = 1;
-        return true;
+        int total = player.getInventory().getItem(source).getCount();
+        invClick(mc, source, 0); // взяли весь стак
+        if (count <= total - count) {
+            // кладём нужное в первый слот по одной, остаток возвращаем
+            for (int i = 0; i < count; i++) invClick(mc, 0, 1);
+            invClick(mc, source, 0);
+        } else {
+            // быстрее наоборот: лишнее оставляем на месте, остальное в первый слот
+            for (int i = 0; i < total - count; i++) invClick(mc, source, 1);
+            invClick(mc, 0, 0);
+        }
+        if (ready(player.getInventory().getItem(0))) return prepare(player);
+        say("не получилось отделить нужное количество, остановлено");
+        return false;
     }
 
     private boolean click(Minecraft mc, int slot) {
@@ -584,8 +600,6 @@ public class AutoSell implements ClientModInitializer {
         sellServer = null;
         buildScript(); // новые цены и паузы
         ahTries = 0;
-        splitSource = -1;
-        repeatTicks = 0;
         index = 0;
         timer = 20;
         active = true;
@@ -646,11 +660,6 @@ public class AutoSell implements ClientModInitializer {
 
         if (!step.action().run(mc)) {
             active = false;
-            return;
-        }
-        if (repeatTicks > 0) {
-            timer = repeatTicks;
-            repeatTicks = 0;
             return;
         }
         timer = Math.max(1, step.ticks());
