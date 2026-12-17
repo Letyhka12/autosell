@@ -40,8 +40,6 @@ import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.lit
 
 public class AutoSell implements ClientModInitializer {
     // настройки
-    private static final int PRICE_MIN = 145000; // цена выбирается случайно
-    private static final int PRICE_MAX = 149999; // от PRICE_MIN до PRICE_MAX
     private static final int DELAY_MIN = 3;      // пауза между продажами, секунды
     private static final int DELAY_MAX = 10;
     private static final int SALES = 5;        // сколько лотов выставлять
@@ -80,6 +78,8 @@ public class AutoSell implements ClientModInitializer {
     private int reconnectTries;
     private int stableTicks;
     private String home = "216";      // анка, где стоит сундук
+    private int priceMin = 145000;    // цена выбирается случайно от priceMin
+    private int priceMax = 149999;    // до priceMax, меняется в /autosell gui
     private String away = "";         // анки для ухода через запятую, пусто = /hub
 
     @Override
@@ -111,7 +111,7 @@ public class AutoSell implements ClientModInitializer {
         sellStart = steps.size();
         for (int i = 0; i < SALES; i++) {
             add(this::equipBottle, 1, false);
-            String command = "/ah sell " + random(PRICE_MIN, PRICE_MAX);
+            String command = "/ah sell " + random(priceMin, priceMax);
             // вся пауза 3-10 сек, из неё вычитаем взятие пузырька и набор текста
             int pause = random(DELAY_MIN * SECOND, DELAY_MAX * SECOND)
                     - SECOND - command.length() * LETTER;
@@ -244,6 +244,21 @@ public class AutoSell implements ClientModInitializer {
         return FabricLoader.getInstance().getConfigDir().resolve("autosell.properties");
     }
 
+    // понимает 230000, 230 000, 230к, 1.5м; при ошибке оставляет старую цену
+    private static int parsePrice(String text, int fallback) {
+        String t = text.toLowerCase().replace(" ", "").replace(',', '.');
+        double factor = 1;
+        if (t.endsWith("к") || t.endsWith("k")) factor = 1_000;
+        if (t.endsWith("м") || t.endsWith("m")) factor = 1_000_000;
+        if (factor > 1) t = t.substring(0, t.length() - 1);
+        try {
+            double value = Double.parseDouble(t) * factor;
+            return value >= 1 && value <= 2_000_000_000 ? (int) Math.round(value) : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
     private void loadConfig() {
         if (!Files.exists(configFile())) return;
         Properties config = new Properties();
@@ -251,6 +266,8 @@ public class AutoSell implements ClientModInitializer {
             config.load(reader);
             home = config.getProperty("home", home);
             away = config.getProperty("away", away);
+            priceMin = parsePrice(config.getProperty("priceMin", ""), priceMin);
+            priceMax = parsePrice(config.getProperty("priceMax", ""), priceMax);
             autostart = Boolean.parseBoolean(config.getProperty("autostart", "true"));
         } catch (IOException ignored) {
         }
@@ -260,6 +277,8 @@ public class AutoSell implements ClientModInitializer {
         Properties config = new Properties();
         config.setProperty("home", home);
         config.setProperty("away", away);
+        config.setProperty("priceMin", String.valueOf(priceMin));
+        config.setProperty("priceMax", String.valueOf(priceMax));
         config.setProperty("autostart", String.valueOf(autostart));
         try (Writer writer = Files.newBufferedWriter(configFile())) {
             config.store(writer, "AutoSell");
@@ -271,6 +290,8 @@ public class AutoSell implements ClientModInitializer {
     private class ConfigScreen extends Screen {
         private EditBox homeBox;
         private EditBox awayBox;
+        private EditBox minBox;
+        private EditBox maxBox;
 
         ConfigScreen() {
             super(Component.literal("AutoSell"));
@@ -287,24 +308,30 @@ public class AutoSell implements ClientModInitializer {
             awayBox.setMaxLength(200);
             awayBox.setValue(away);
             addRenderableWidget(awayBox);
+            minBox = new EditBox(font, x, y + 90, 95, 20, Component.literal("price from"));
+            minBox.setValue(String.valueOf(priceMin));
+            addRenderableWidget(minBox);
+            maxBox = new EditBox(font, x + 105, y + 90, 95, 20, Component.literal("price to"));
+            maxBox.setValue(String.valueOf(priceMax));
+            addRenderableWidget(maxBox);
             addRenderableWidget(Button.builder(Component.literal("Старт"), button -> {
                 apply();
                 onClose();
                 start(true);
-            }).bounds(x, y + 80, 64, 20).build());
+            }).bounds(x, y + 125, 64, 20).build());
             addRenderableWidget(Button.builder(Component.literal("Стоп"), button -> {
                 onClose();
                 AutoSell.this.stop("остановлено");
-            }).bounds(x + 68, y + 80, 64, 20).build());
+            }).bounds(x + 68, y + 125, 64, 20).build());
             addRenderableWidget(Button.builder(Component.literal("Сохранить"), button -> {
                 apply();
                 onClose();
-            }).bounds(x + 136, y + 80, 64, 20).build());
+            }).bounds(x + 136, y + 125, 64, 20).build());
             addRenderableWidget(Button.builder(autostartLabel(), button -> {
                 autostart = !autostart;
                 button.setMessage(autostartLabel());
                 saveConfig();
-            }).bounds(x, y + 104, 200, 20).build());
+            }).bounds(x, y + 149, 200, 20).build());
         }
 
         private Component autostartLabel() {
@@ -315,6 +342,13 @@ public class AutoSell implements ClientModInitializer {
             String digits = homeBox.getValue().replaceAll("[^0-9]", "");
             if (!digits.isEmpty()) home = digits;
             away = awayBox.getValue().trim();
+            priceMin = parsePrice(minBox.getValue(), priceMin);
+            priceMax = parsePrice(maxBox.getValue(), priceMax);
+            if (priceMin > priceMax) {
+                int swap = priceMin;
+                priceMin = priceMax;
+                priceMax = swap;
+            }
             saveConfig();
         }
 
@@ -325,6 +359,8 @@ public class AutoSell implements ClientModInitializer {
             int y = height / 2 - 60;
             graphics.drawString(font, "Анка с сундуком (например 216)", x, y - 12, 0xFFFFFFFF);
             graphics.drawString(font, "Анки для продажи (через запятую)", x, y + 33, 0xFFFFFFFF);
+            graphics.drawString(font, "Цена от", x, y + 78, 0xFFFFFFFF);
+            graphics.drawString(font, "Цена до", x + 105, y + 78, 0xFFFFFFFF);
         }
 
         @Override
