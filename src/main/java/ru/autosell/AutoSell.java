@@ -39,20 +39,20 @@ import net.minecraft.world.item.ItemStack;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
 
 public class AutoSell implements ClientModInitializer {
     // настройки
-    private static final int DELAY_MIN = 3;      // пауза между продажами, секунды
-    private static final int DELAY_MAX = 10;
     private static final int SALES = 5;        // сколько лотов выставлять
     private static final int KEEP = 5;         // осталось столько стаков или меньше: идём к сундуку
     private static final int AWAY_WAIT = 40;   // секунд сидеть на другой анке
     private static final int AFTER_JOIN = 10;  // секунд после захода до /ah
     private static final int BUTTON_SLOT = 46; // кнопка в окне /ah
     private static final int CLICKS = 5;       // сколько лотов снимать
+    private static final int CLICK_WAIT = 10; // тиков между кликами по инвентарю (10 = полсекунды)
     private static final int SECOND = 20;      // тиков в секунде
     private static final int LETTER = 2;       // тиков на одну букву
 
@@ -91,6 +91,11 @@ public class AutoSell implements ClientModInitializer {
     private final int[] amount = new int[ROWS]; // по сколько штук продавать, 0 = весь стак
     private int price;            // цена текущего лота
     private int priceFloor;       // ниже этой цены не опускаемся
+    private int delayMin = 3;      // пауза между продажами, секунды (меняется в /autosell gui)
+    private int delayMax = 10;
+    private int lastPause;
+    private int confirmTries;
+    private boolean sellRest;     // продаём остатки меньше нужной пачки
     private boolean tooExpensive; // сервер ответил "слишком дорого"
     private String command = "";      // команда продажи для предмета в руке
     private String away = "";         // анки для ухода через запятую, пусто = /hub
@@ -116,29 +121,29 @@ public class AutoSell implements ClientModInitializer {
         steps.clear();
         add(mc -> true, 0, false);
         if (refill) {
-            add(mc -> { mc.player.connection.sendCommand("an" + home); return true; }, AFTER_JOIN, false);
+            typeLine(() -> "/an" + home, random(AFTER_JOIN, AFTER_JOIN + 4));
             addChestSteps();
         }
         if (refill || sellServer == null) {
             sellServer = nextAway();
-            add(mc -> { mc.player.connection.sendCommand(sellServer); return true; }, AFTER_JOIN, false);
+            typeLine(() -> "/" + sellServer, random(AFTER_JOIN, AFTER_JOIN + 4));
             refill = false;
         }
         sellStart = steps.size();
         for (int i = 0; i < SALES; i++) {
             add(this::equipBottle, 1, false);
                         // вся пауза 3-10 сек, из неё вычитаем взятие пузырька и набор текста
-            int pause = random(DELAY_MIN * SECOND, DELAY_MAX * SECOND)
+            int pause = nextPause()
                     - SECOND - 16 * LETTER;
             // после последней продажи сразу идём в /hub
             typeCommand(i == SALES - 1 ? SECOND : pause);
         }
         // хаб, возврат на анку продажи и снятие лотов
         relistStart = steps.size();
-        add(mc -> { mc.player.connection.sendCommand("hub"); return true; }, AWAY_WAIT, false);
-        add(mc -> { mc.player.connection.sendCommand(sellServer); return true; }, AFTER_JOIN, false);
+        typeLine(() -> "/hub", random(AWAY_WAIT - 5, AWAY_WAIT + 5));
+        typeLine(() -> "/" + sellServer, random(AFTER_JOIN, AFTER_JOIN + 4));
         int ahStep = steps.size();
-        add(mc -> { mc.player.connection.sendCommand("ah"); return true; }, 2, false);
+        typeLine(() -> "/ah", 2);
         // окно не открылось (рано после захода): пишем /ah ещё раз
         add(mc -> {
             if (mc.player.containerMenu != mc.player.inventoryMenu) {
@@ -191,17 +196,55 @@ public class AutoSell implements ClientModInitializer {
             return true;
         }, 2 * SECOND, true)); // две секунды ждём ответ сервера
         steps.add(new Step(mc -> {
-            if (!tooExpensive) return true;
-            // сбавляем 5-10к (для дешёвых предметов не больше десятой части)
-            price -= Math.max(1, Math.min(random(5000, 10000), price / 10));
-            if (price < priceFloor) {
-                say("цену пришлось бы сбить больше чем вдвое, остановлено");
+            if (!tooExpensive) {
+                confirmTries = 0;
+                return true;
+            }
+            // сервер просит подтвердить дорогую цену: вводим ту же команду ещё раз
+            if (++confirmTries > 3) {
+                say("сервер не принимает цену, остановлено");
                 return false;
             }
-            command = "/ah sell " + price;
-            index = typeStart - 1; // набираем команду заново
+            index = typeStart - 1;
             return true;
         }, Math.max(1, pause - 2 * SECOND), true));
+    }
+
+    // открывает чат, набирает любую команду по букве, отправляет и ждёт wait секунд
+    private void typeLine(Supplier<String> line, int wait) {
+        int max = 16;
+        int sendIndex = steps.size() + max;
+        for (int i = 1; i <= max; i++) {
+            int length = i;
+            boolean first = i == 1;
+            steps.add(new Step(mc -> {
+                String text = line.get();
+                if (!first && !(mc.screen instanceof ChatScreen)) return chatClosed();
+                if (length > text.length()) {
+                    index = sendIndex - 1; // команда уже набрана целиком
+                    return true;
+                }
+                mc.setScreen(new ChatScreen(text.substring(0, length), false));
+                return true;
+            }, LETTER, !first));
+        }
+        steps.add(new Step(mc -> {
+            if (!(mc.screen instanceof ChatScreen)) return chatClosed();
+            mc.player.connection.sendCommand(line.get().substring(1));
+            mc.setScreen(null);
+            return true;
+        }, wait * SECOND, true));
+    }
+
+    // пауза между продажами: каждый раз отличается от предыдущей минимум на секунду
+    private int nextPause() {
+        int pause;
+        int tries = 0;
+        do {
+            pause = random(delayMin * SECOND, delayMax * SECOND);
+        } while (Math.abs(pause - lastPause) < SECOND && ++tries < 20);
+        lastPause = pause;
+        return pause;
     }
 
     private static int random(int min, int max) {
@@ -246,17 +289,16 @@ public class AutoSell implements ClientModInitializer {
                 }
                 index = closeStep - 1; // в сундуке больше нет пузырьков
                 return true;
-            }, 3, true));
+            }, 10, true));
         }
         steps.add(new Step(mc -> {
             mc.player.closeContainer();
             if (bottleStacks(mc) > 0) return true;
             // сундук пуст: уходим в хаб, через 15 минут проверяем снова
             say("сундук пуст, проверю через 15 минут");
-            mc.player.connection.sendCommand("hub");
             refill = true;
             steps.clear();
-            add(m -> true, EMPTY_WAIT, false); // после этого шага начнётся новый круг
+            typeLine(() -> "/hub", random(EMPTY_WAIT - 60, EMPTY_WAIT + 120)); // после этого начнётся новый круг
             index = -1;
             return true;
         }, SECOND, true));
@@ -266,7 +308,7 @@ public class AutoSell implements ClientModInitializer {
         int count = 0;
         for (int i = 0; i < 36; i++) {
             ItemStack stack = mc.player.getInventory().getItem(i);
-            count += lots(stack);
+            count += Math.max(1, lots(stack)) * (rowOf(stack) >= 0 ? 1 : 0);
         }
         return count;
     }
@@ -333,6 +375,8 @@ public class AutoSell implements ClientModInitializer {
                 String old = Boolean.parseBoolean(config.getProperty("single" + i, "false")) ? "1" : "0";
                 amount[i] = parseAmount(config.getProperty("amount" + i, old));
             }
+            delayMin = Math.max(1, parseAmount(config.getProperty("delayMin", String.valueOf(delayMin))));
+            delayMax = Math.max(delayMin, parseAmount(config.getProperty("delayMax", String.valueOf(delayMax))));
             autostart = Boolean.parseBoolean(config.getProperty("autostart", "true"));
         } catch (IOException ignored) {
         }
@@ -342,6 +386,8 @@ public class AutoSell implements ClientModInitializer {
         Properties config = new Properties();
         config.setProperty("home", home);
         config.setProperty("away", away);
+        config.setProperty("delayMin", String.valueOf(delayMin));
+        config.setProperty("delayMax", String.valueOf(delayMax));
         for (int i = 0; i < ROWS; i++) {
             config.setProperty("item" + i, itemNames[i]);
             config.setProperty("amount" + i, String.valueOf(amount[i]));
@@ -363,6 +409,8 @@ public class AutoSell implements ClientModInitializer {
         private final EditBox[] minBoxes = new EditBox[ROWS];
         private final EditBox[] maxBoxes = new EditBox[ROWS];
         private final EditBox[] amountBoxes = new EditBox[ROWS];
+        private EditBox delayMinBox;
+        private EditBox delayMaxBox;
 
         ConfigScreen() {
             super(Component.literal("AutoSell"));
@@ -386,24 +434,26 @@ public class AutoSell implements ClientModInitializer {
                 maxBoxes[i] = box(x + 150, row, 50, priceMax[i] > 0 ? String.valueOf(priceMax[i]) : "");
                 amountBoxes[i] = box(x + 205, row, 30, amount[i] > 0 ? String.valueOf(amount[i]) : "");
             }
+            delayMinBox = box(x + 95, y + 214, 50, String.valueOf(delayMin));
+            delayMaxBox = box(x + 150, y + 214, 50, String.valueOf(delayMax));
             addRenderableWidget(Button.builder(Component.literal("Старт"), button -> {
                 apply();
                 onClose();
                 start(true);
-            }).bounds(x, y + 214, 64, 20).build());
+            }).bounds(x, y + 240, 64, 20).build());
             addRenderableWidget(Button.builder(Component.literal("Стоп"), button -> {
                 onClose();
                 AutoSell.this.stop("остановлено");
-            }).bounds(x + 68, y + 214, 64, 20).build());
+            }).bounds(x + 68, y + 240, 64, 20).build());
             addRenderableWidget(Button.builder(Component.literal("Сохранить"), button -> {
                 apply();
                 onClose();
-            }).bounds(x + 136, y + 214, 64, 20).build());
+            }).bounds(x + 136, y + 240, 64, 20).build());
             addRenderableWidget(Button.builder(autostartLabel(), button -> {
                 autostart = !autostart;
                 button.setMessage(autostartLabel());
                 saveConfig();
-            }).bounds(x, y + 236, 200, 20).build());
+            }).bounds(x, y + 262, 200, 20).build());
         }
 
         private EditBox box(int x, int y, int boxWidth, String value) {
@@ -431,6 +481,8 @@ public class AutoSell implements ClientModInitializer {
                 priceMin[i] = Math.min(from, to);
                 priceMax[i] = Math.max(from, to);
             }
+            delayMin = Math.max(1, parseAmount(delayMinBox.getValue()));
+            delayMax = Math.max(delayMin, parseAmount(delayMaxBox.getValue()));
             saveConfig();
         }
 
@@ -445,6 +497,7 @@ public class AutoSell implements ClientModInitializer {
             graphics.drawString(font, "Цена от", x + 95, y + 78, 0xFFFFFFFF);
             graphics.drawString(font, "Цена до", x + 150, y + 78, 0xFFFFFFFF);
             graphics.drawString(font, "Кол-во", x + 205, y + 78, 0xFFFFFFFF);
+            graphics.drawString(font, "Пауза, сек:", x, y + 219, 0xFFFFFFFF);
         }
 
         @Override
@@ -516,7 +569,7 @@ public class AutoSell implements ClientModInitializer {
     // в первом слоте уже лежит то, что можно выставлять как есть
     private boolean ready(ItemStack stack) {
         int row = rowOf(stack);
-        return row >= 0 && (amount[row] == 0 || stack.getCount() == amount[row]);
+        return row >= 0 && (sellRest || amount[row] == 0 || stack.getCount() == amount[row]);
     }
 
     // клик по слоту инвентаря: button 0 = левая кнопка мыши, 1 = правая
@@ -533,7 +586,23 @@ public class AutoSell implements ClientModInitializer {
         return -1;
     }
 
-    // складывает неполные стаки вместе, чтобы набралась пачка нужного размера
+    private final java.util.ArrayDeque<int[]> clickQueue = new java.util.ArrayDeque<>();
+    private int finishTarget = -1;
+    private boolean finishRest;
+    private int waitOverride;
+
+    private void queueClick(int slot, int button) {
+        clickQueue.add(new int[] {slot, button});
+    }
+
+    // повторить этот же шаг через ticks тиков
+    private boolean again(int ticks) {
+        index--;
+        waitOverride = ticks;
+        return true;
+    }
+
+    // планирует клики, чтобы сложить неполные стаки в пачку нужного размера
     private boolean merge(Minecraft mc) {
         LocalPlayer player = mc.player;
         for (int base = 0; base < 36; base++) {
@@ -546,21 +615,62 @@ public class AutoSell implements ClientModInitializer {
                 if (ItemStack.isSameItemSameComponents(stack, other)) total += other.getCount();
             }
             if (total < amount[row]) continue;
-            for (int i = 0; i < 36 && player.getInventory().getItem(base).getCount() < amount[row]; i++) {
-                if (i == base || !ItemStack.isSameItemSameComponents(
-                        player.getInventory().getItem(base), player.getInventory().getItem(i))) continue;
-                invClick(mc, i, 0);    // взяли
-                invClick(mc, base, 0); // добавили к основному стаку
-                if (!player.inventoryMenu.getCarried().isEmpty()) invClick(mc, i, 0); // лишнее назад
+            int have = stack.getCount();
+            boolean planned = false;
+            for (int i = 0; i < 36 && have < amount[row]; i++) {
+                ItemStack other = player.getInventory().getItem(i);
+                if (i == base || !ItemStack.isSameItemSameComponents(stack, other)) continue;
+                int move = Math.min(other.getCount(), stack.getMaxStackSize() - have);
+                if (move <= 0) break;
+                queueClick(i, 0);
+                queueClick(base, 0);
+                if (move < other.getCount()) queueClick(i, 0);
+                have += move;
+                planned = true;
             }
-            return true;
+            if (planned) return true;
         }
         return false;
+    }
+
+    // планирует клики, чтобы собрать остатки одного предмета в стак base
+    private boolean mergeRest(Minecraft mc, int base) {
+        LocalPlayer player = mc.player;
+        ItemStack stack = player.getInventory().getItem(base);
+        int have = stack.getCount();
+        boolean planned = false;
+        for (int i = 0; i < 36; i++) {
+            ItemStack other = player.getInventory().getItem(i);
+            if (i == base || !ItemStack.isSameItemSameComponents(stack, other)) continue;
+            int move = Math.min(other.getCount(), stack.getMaxStackSize() - have);
+            if (move <= 0) break;
+            queueClick(i, 0);
+            queueClick(base, 0);
+            if (move < other.getCount()) queueClick(i, 0);
+            have += move;
+            planned = true;
+        }
+        return planned;
     }
 
     // берёт в руку следующий лот из любого слота хотбара или инвентаря
     private boolean equipBottle(Minecraft mc) {
         LocalPlayer player = mc.player;
+        // клики выполняются по одному с паузой между ними
+        if (!clickQueue.isEmpty()) {
+            int[] c = clickQueue.poll();
+            invClick(mc, c[0], c[1]);
+            return again(CLICK_WAIT);
+        }
+        if (finishTarget >= 0) {
+            player.getInventory().setSelectedSlot(finishTarget);
+            finishTarget = -1;
+            sellRest = finishRest;
+            if (ready(player.getMainHandItem())) return prepare(player);
+            say("не получилось взять нужное количество, остановлено");
+            return false;
+        }
+        sellRest = false;
         // готовый лот уже в хотбаре: просто переключаемся на этот слот
         for (int i = 0; i < 9; i++) {
             if (!ready(player.getInventory().getItem(i))) continue;
@@ -571,9 +681,16 @@ public class AutoSell implements ClientModInitializer {
         for (int i = 0; i < 36 && source < 0; i++) {
             if (lots(player.getInventory().getItem(i)) > 0) source = i;
         }
-        if (source < 0 && merge(mc)) {
+        if (source < 0 && merge(mc)) return again(CLICK_WAIT);
+        boolean rest = false;
+        if (source < 0) {
+            // полных пачек нет: собираем остатки в один стак и продаём его целиком
             for (int i = 0; i < 36 && source < 0; i++) {
-                if (lots(player.getInventory().getItem(i)) > 0) source = i;
+                if (rowOf(player.getInventory().getItem(i)) >= 0) source = i;
+            }
+            if (source >= 0) {
+                if (mergeRest(mc, source)) return again(CLICK_WAIT);
+                rest = true;
             }
         }
         if (source < 0) {
@@ -582,7 +699,7 @@ public class AutoSell implements ClientModInitializer {
             return true;
         }
         ItemStack stack = player.getInventory().getItem(source);
-        int count = amount[rowOf(stack)];
+        int count = rest ? 0 : amount[rowOf(stack)];
         int total = stack.getCount();
         int target = emptySlot(player, 0, 9, source);
         if (count == 0 || total == count) {
@@ -593,31 +710,34 @@ public class AutoSell implements ClientModInitializer {
                 mc.gameMode.handleInventoryMouseClick(player.inventoryMenu.containerId,
                         source, target, ClickType.SWAP, player);
             }
-        } else {
-            // нужна часть стака: для неё нужен пустой слот в хотбаре
-            if (target < 0) {
-                target = source == 0 ? 1 : 0;
-                int empty = emptySlot(player, 9, 36, source);
-                if (empty < 0) {
-                    say("нужен свободный слот, чтобы разделить стак, остановлено");
-                    return false;
-                }
-                invClick(mc, target, 0);
-                invClick(mc, empty, 0);
-            }
-            invClick(mc, source, 0); // взяли весь стак
-            if (count <= total - count) {
-                for (int i = 0; i < count; i++) invClick(mc, target, 1);
-                invClick(mc, source, 0);
-            } else {
-                for (int i = 0; i < total - count; i++) invClick(mc, source, 1);
-                invClick(mc, target, 0);
-            }
+            player.getInventory().setSelectedSlot(target);
+            sellRest = rest;
+            if (ready(player.getMainHandItem())) return prepare(player);
+            say("не получилось взять нужное количество, остановлено");
+            return false;
         }
-        player.getInventory().setSelectedSlot(target);
-        if (ready(player.getMainHandItem())) return prepare(player);
-        say("не получилось взять нужное количество, остановлено");
-        return false;
+        // нужна часть стака: для неё нужен пустой слот в хотбаре
+        if (target < 0) {
+            target = source == 0 ? 1 : 0;
+            int empty = emptySlot(player, 9, 36, source);
+            if (empty < 0) {
+                say("нужен свободный слот, чтобы разделить стак, остановлено");
+                return false;
+            }
+            queueClick(target, 0);
+            queueClick(empty, 0);
+        }
+        queueClick(source, 0); // взять весь стак
+        if (count <= total - count) {
+            for (int i = 0; i < count; i++) queueClick(target, 1);
+            queueClick(source, 0);
+        } else {
+            for (int i = 0; i < total - count; i++) queueClick(source, 1);
+            queueClick(target, 0);
+        }
+        finishTarget = target;
+        finishRest = rest;
+        return again(CLICK_WAIT);
     }
 
     private boolean click(Minecraft mc, int slot) {
@@ -646,10 +766,13 @@ public class AutoSell implements ClientModInitializer {
         sellServer = null;
         buildScript(); // новые цены и паузы
         ahTries = 0;
+        clickQueue.clear();
+        finishTarget = -1;
+        waitOverride = 0;
         index = 0;
         timer = 20;
         active = true;
-        say("старт, версия 8" + (repeat ? " по кругу. Стоп: /autosell stop" : ""));
+        say("старт, версия 15" + (repeat ? " по кругу. Стоп: /autosell stop" : ""));
         return 1;
     }
 
@@ -708,7 +831,11 @@ public class AutoSell implements ClientModInitializer {
             active = false;
             return;
         }
-        timer = Math.max(1, step.ticks());
+        int wait = step.ticks();
+        if (waitOverride > 0) { wait = waitOverride; waitOverride = 0; }
+        else if (wait == LETTER) wait = random(1, 4);                    // буквы набираются с разной скоростью
+        else if (wait >= 10) wait += random(-wait / 6, wait / 6);   // остальные паузы тоже чуть гуляют
+        timer = Math.max(1, wait);
         if (++index < steps.size()) return;
         index = 0;
         if (loop) buildScript();
