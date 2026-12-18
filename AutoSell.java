@@ -93,6 +93,7 @@ public class AutoSell implements ClientModInitializer {
     private int delayMin = 3;      // пауза между продажами, секунды (меняется в /autosell gui)
     private int delayMax = 10;
     private int lastPause;
+    private int confirmTries;
     private boolean sellRest;     // продаём остатки меньше нужной пачки
     private boolean tooExpensive; // сервер ответил "слишком дорого"
     private String command = "";      // команда продажи для предмета в руке
@@ -194,15 +195,16 @@ public class AutoSell implements ClientModInitializer {
             return true;
         }, 2 * SECOND, true)); // две секунды ждём ответ сервера
         steps.add(new Step(mc -> {
-            if (!tooExpensive) return true;
-            // сбавляем 5-10к (для дешёвых предметов не больше десятой части)
-            price -= Math.max(1, Math.min(random(5000, 10000), price / 10));
-            if (price < priceFloor) {
-                say("цену пришлось бы сбить больше чем вдвое, остановлено");
+            if (!tooExpensive) {
+                confirmTries = 0;
+                return true;
+            }
+            // сервер просит подтвердить дорогую цену: вводим ту же команду ещё раз
+            if (++confirmTries > 3) {
+                say("сервер не принимает цену, остановлено");
                 return false;
             }
-            command = "/ah sell " + price;
-            index = typeStart - 1; // набираем команду заново
+            index = typeStart - 1;
             return true;
         }, Math.max(1, pause - 2 * SECOND), true));
     }
@@ -718,7 +720,7 @@ public class AutoSell implements ClientModInitializer {
         index = 0;
         timer = 20;
         active = true;
-        say("старт, версия 13" + (repeat ? " по кругу. Стоп: /autosell stop" : ""));
+        say("старт, версия 14" + (repeat ? " по кругу. Стоп: /autosell stop" : ""));
         return 1;
     }
 
