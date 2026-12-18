@@ -92,7 +92,6 @@ public class AutoSell implements ClientModInitializer {
     private final int[] amount = new int[ROWS]; // по сколько штук продавать, 0 = весь стак
     private int price;            // цена текущего лота
     private int priceFloor;       // ниже этой цены не опускаемся
-    private boolean sellRest;     // продаём остатки меньше нужной пачки
     private boolean tooExpensive; // сервер ответил "слишком дорого"
     private String command = "";      // команда продажи для предмета в руке
     private String away = "";         // анки для ухода через запятую, пусто = /hub
@@ -173,6 +172,12 @@ public class AutoSell implements ClientModInitializer {
             boolean first = i == 1;
             steps.add(new Step(mc -> {
                 if (!first && !(mc.screen instanceof ChatScreen)) return chatClosed();
+                if (first && random(0, 3) == 0) {
+                    // иногда команда достаётся из истории чата стрелкой вверх, а не набирается
+                    mc.setScreen(new ChatScreen(command, false));
+                    index = typeStart + longest - 1; // сразу к отправке
+                    return true;
+                }
                 mc.setScreen(new ChatScreen(command.substring(0, Math.min(length, command.length())), false));
                 return true;
             }, LETTER, first ? false : true));
@@ -188,7 +193,7 @@ public class AutoSell implements ClientModInitializer {
             // ещё раз сообщаем серверу, какой слот в руке (после смены анки он мог забыть)
             mc.player.connection.send(
                     new ServerboundSetCarriedItemPacket(mc.player.getInventory().getSelectedSlot()));
-            mc.player.connection.sendCommand(command.substring(1));
+            sendTracked(mc, command.substring(1));
             mc.setScreen(null);
             return true;
         }, 2 * SECOND, true)); // две секунды ждём ответ сервера
@@ -206,7 +211,14 @@ public class AutoSell implements ClientModInitializer {
         }, Math.max(1, pause - 2 * SECOND), true));
     }
 
-    // открывает чат, набирает любую команду по букве, отправляет и ждёт wait секунд
+    // отправляет команду и запоминает её в истории чата (стрелка вверх), как при обычном вводе
+    private static void sendTracked(Minecraft mc, String cmd) {
+        mc.gui.getChat().addRecentChat("/" + cmd);
+        mc.player.connection.sendCommand(cmd);
+    }
+
+    // открывает чат, набирает команду по букве (иногда она появляется сразу целиком,
+    // как из истории чата), отправляет и ждёт wait секунд
     private void typeLine(Supplier<String> line, int wait) {
         int max = 16;
         int sendIndex = steps.size() + max;
@@ -216,6 +228,11 @@ public class AutoSell implements ClientModInitializer {
             steps.add(new Step(mc -> {
                 String text = line.get();
                 if (!first && !(mc.screen instanceof ChatScreen)) return chatClosed();
+                if (first && random(0, 3) == 0) {
+                    mc.setScreen(new ChatScreen(text, false));
+                    index = sendIndex - 1; // сразу к отправке
+                    return true;
+                }
                 if (length > text.length()) {
                     index = sendIndex - 1; // команда уже набрана целиком
                     return true;
@@ -226,7 +243,7 @@ public class AutoSell implements ClientModInitializer {
         }
         steps.add(new Step(mc -> {
             if (!(mc.screen instanceof ChatScreen)) return chatClosed();
-            mc.player.connection.sendCommand(line.get().substring(1));
+            sendTracked(mc, line.get().substring(1));
             mc.setScreen(null);
             return true;
         }, wait * SECOND, true));
@@ -293,7 +310,7 @@ public class AutoSell implements ClientModInitializer {
         int count = 0;
         for (int i = 0; i < 36; i++) {
             ItemStack stack = mc.player.getInventory().getItem(i);
-            count += Math.max(1, lots(stack)) * (rowOf(stack) >= 0 ? 1 : 0);
+            count += lots(stack);
         }
         return count;
     }
@@ -543,7 +560,7 @@ public class AutoSell implements ClientModInitializer {
     // в первом слоте уже лежит то, что можно выставлять как есть
     private boolean ready(ItemStack stack) {
         int row = rowOf(stack);
-        return row >= 0 && (sellRest || amount[row] == 0 || stack.getCount() == amount[row]);
+        return row >= 0 && (amount[row] == 0 || stack.getCount() == amount[row]);
     }
 
     // клик по слоту инвентаря: button 0 = левая кнопка мыши, 1 = правая
@@ -588,7 +605,6 @@ public class AutoSell implements ClientModInitializer {
     // берёт в руку следующий лот из любого слота хотбара или инвентаря
     private boolean equipBottle(Minecraft mc) {
         LocalPlayer player = mc.player;
-        sellRest = false;
         // готовый лот уже в хотбаре: просто переключаемся на этот слот
         for (int i = 0; i < 9; i++) {
             if (!ready(player.getInventory().getItem(i))) continue;
@@ -604,30 +620,13 @@ public class AutoSell implements ClientModInitializer {
                 if (lots(player.getInventory().getItem(i)) > 0) source = i;
             }
         }
-        boolean rest = false;
-        if (source < 0) {
-            // полных пачек нет: собираем остатки в один стак и продаём его целиком
-            for (int i = 0; i < 36 && source < 0; i++) {
-                if (rowOf(player.getInventory().getItem(i)) >= 0) source = i;
-            }
-            if (source >= 0) {
-                for (int i = 0; i < 36; i++) {
-                    if (i == source || !ItemStack.isSameItemSameComponents(
-                            player.getInventory().getItem(source), player.getInventory().getItem(i))) continue;
-                    invClick(mc, i, 0);
-                    invClick(mc, source, 0);
-                    if (!player.inventoryMenu.getCarried().isEmpty()) invClick(mc, i, 0);
-                }
-                rest = true;
-            }
-        }
         if (source < 0) {
             // предметы кончились: пропускаем остальные продажи и переходим к ожиданию
             index = relistStart - 1;
             return true;
         }
         ItemStack stack = player.getInventory().getItem(source);
-        int count = rest ? 0 : amount[rowOf(stack)];
+        int count = amount[rowOf(stack)];
         int total = stack.getCount();
         int target = emptySlot(player, 0, 9, source);
         if (count == 0 || total == count) {
@@ -660,7 +659,6 @@ public class AutoSell implements ClientModInitializer {
             }
         }
         player.getInventory().setSelectedSlot(target);
-        sellRest = rest;
         if (ready(player.getMainHandItem())) return prepare(player);
         say("не получилось взять нужное количество, остановлено");
         return false;
@@ -695,7 +693,7 @@ public class AutoSell implements ClientModInitializer {
         index = 0;
         timer = 20;
         active = true;
-        say("старт, версия 10" + (repeat ? " по кругу. Стоп: /autosell stop" : ""));
+        say("старт, версия 18" + (repeat ? " по кругу. Стоп: /autosell stop" : ""));
         return 1;
     }
 
